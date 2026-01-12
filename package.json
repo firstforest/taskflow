@@ -1,21 +1,23 @@
 {
   "name": "marktime",
-  "displayName": "marktime",
-  "description": "",
+  "displayName": "MarkTime - Task Flow",
+  "description": "Markdown-based task scheduling with timeline visualization",
   "version": "0.0.1",
   "engines": {
-    "vscode": "^1.108.1"
+    "vscode": "^1.108.0"
   },
   "categories": [
     "Other"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onCommand:marktime.openTaskFlow"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
-        "command": "marktime.helloWorld",
-        "title": "Hello World"
+        "command": "marktime.openTaskFlow",
+        "title": "MarkTime: Open Task Flow"
       }
     ]
   },
@@ -33,10 +35,17 @@
     "lint": "eslint src",
     "test": "vscode-test"
   },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "lucide-react": "^0.468.0"
+  },
   "devDependencies": {
     "@types/vscode": "^1.108.1",
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
     "typescript-eslint": "^8.52.0",
     "eslint": "^9.39.2",
     "esbuild": "^0.27.2",
