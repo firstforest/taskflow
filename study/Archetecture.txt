@@ -1,0 +1,180 @@
+Task Flow - VS Code Extension Architectureこのドキュメントは、Reactベースの「Task Flow」アプリをVS Code拡張機能に移植するための設計と実装ガイドです。1. アーキテクチャ概要VS Code拡張機能は「Extension Host（バックエンド）」と「Webview（フロントエンド）」の2つのプロセスで動作し、メッセージングで通信します。Frontend (Webview): 現在の TaskScheduler.jsx をほぼそのまま使用します。ただし、データ管理（useState）の一部をバックエンドからのメッセージ受信に置き換えます。Backend (Extension Host): VS Code API (vscode.workspace, vscode.window) を使用して、実際のファイルを読み書きします。データフロー図sequenceDiagram
+    participant User
+    participant Webview (React)
+    participant ExtHost (Node.js)
+    participant FileSystem
+
+    Note over ExtHost: 起動時にMarkdownファイルをスキャン
+    ExtHost->>FileSystem: workspace.findFiles('**/*.md')
+    FileSystem-->>ExtHost: File List
+    ExtHost->>Webview: postMessage({ type: 'INIT_DATA', files: ... })
+
+    Note over Webview: ユーザーがタスクを追加/変更
+    User->>Webview: タスクをTodayに追加
+    Webview->>ExtHost: postMessage({ type: 'UPDATE_FILE', path: 'Inbox.md', content: ... })
+    ExtHost->>FileSystem: fs.writeFile(...)
+
+    Note over FileSystem: ユーザーがVS Codeで直接編集
+    User->>FileSystem: VS Codeエディタでファイルを保存
+    FileSystem-->>ExtHost: onDidChangeTextDocument
+    ExtHost->>Webview: postMessage({ type: 'FILE_CHANGED', path: ..., content: ... })
+2. プロジェクト構成my-task-flow-extension/
+├── package.json        // 拡張機能のマニフェスト
+├── src/
+│   ├── extension.ts    // 【Backend】VS Codeとの連携ロジック
+│   └── webview/        // 【Frontend】Reactアプリ
+│       ├── index.tsx   // エントリーポイント
+│       └── TaskScheduler.tsx // 既存のコンポーネント
+└── tsconfig.json
+3. 実装詳細A. Backend (src/extension.ts)バックエンドは「ファイル監視」と「Webviewへのデータ供給」を担当します。import * as vscode from 'vscode';
+import * as path from 'path';
+
+export function activate(context: vscode.ExtensionContext) {
+  // コマンド登録: Task Flowを開く
+  let disposable = vscode.commands.registerCommand('taskFlow.start', () => {
+    TaskFlowPanel.createOrShow(context.extensionUri);
+  });
+
+  context.subscriptions.push(disposable);
+}
+
+class TaskFlowPanel {
+  public static currentPanel: TaskFlowPanel | undefined;
+  private readonly _panel: vscode.WebviewPanel;
+  private _disposables: vscode.Disposable[] = [];
+
+  // ... パネル生成ロジック (createOrShow) は省略 ...
+
+  private constructor(panel: vscode.WebviewPanel, extensionUri: vscode.Uri) {
+    this._panel = panel;
+
+    // 1. WebviewにHTMLコンテンツを設定
+    this._panel.webview.html = this._getHtmlForWebview(this._panel.webview, extensionUri);
+
+    // 2. フロントエンドからのメッセージを受信
+    this._panel.webview.onDidReceiveMessage(
+      async (message) => {
+        switch (message.command) {
+          case 'requestFiles':
+            this._sendAllMarkdownFiles();
+            return;
+          case 'updateFile':
+            this._updateFile(message.path, message.content);
+            return;
+          case 'openFile':
+            this._openFileInEditor(message.path);
+            return;
+        }
+      },
+      null,
+      this._disposables
+    );
+
+    // 3. ファイルシステムの変更を監視して通知 (双方向同期の肝)
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*.md');
+    watcher.onDidChange((uri) => this._onFileChanged(uri));
+    this._disposables.push(watcher);
+    
+    // エディタでの入力中の変更も検知したい場合
+    vscode.workspace.onDidChangeTextDocument((e) => {
+        if (e.document.languageId === 'markdown') {
+            this._onFileChanged(e.document.uri);
+        }
+    }, null, this._disposables);
+  }
+
+  // 全Markdownファイルをスキャンして送信
+  private async _sendAllMarkdownFiles() {
+    const files = await vscode.workspace.findFiles('**/*.md', '**/node_modules/**');
+    const fileData = await Promise.all(files.map(async (uri) => {
+      const uint8Array = await vscode.workspace.fs.readFile(uri);
+      return {
+        id: uri.toString(),
+        path: uri.fsPath,
+        name: path.basename(uri.fsPath),
+        content: new TextDecoder().decode(uint8Array)
+      };
+    }));
+
+    this._panel.webview.postMessage({ command: 'syncFiles', files: fileData });
+  }
+
+  // ファイル書き込み (Block ID同期などで使用)
+  private async _updateFile(filePath: string, newContent: string) {
+    const uri = vscode.Uri.file(filePath);
+    const encoder = new TextEncoder();
+    await vscode.workspace.fs.writeFile(uri, encoder.encode(newContent));
+  }
+  
+  // ファイルが変更されたらWebviewに通知
+  private async _onFileChanged(uri: vscode.Uri) {
+    // 自身(Webview)による変更かどうかの判定が必要だが、
+    // ここでは単純に最新の状態を送る（React側で差分チェックする）
+    const uint8Array = await vscode.workspace.fs.readFile(uri);
+    const content = new TextDecoder().decode(uint8Array);
+    
+    this._panel.webview.postMessage({
+        command: 'fileChanged',
+        file: {
+            id: uri.toString(),
+            path: uri.fsPath,
+            name: path.basename(uri.fsPath),
+            content: content
+        }
+    });
+  }
+
+  // ... _getHtmlForWebview (Reactビルドを読み込むHTML生成) ...
+}
+B. Frontend (src/webview/TaskScheduler.tsx) の修正点既存の TaskScheduler.jsx を、VS Code APIと通信するように修正します。主な変更点:const vscode = acquireVsCodeApi(); の追加。INITIAL_FILES を削除し、useEffect で vscode.postMessage({ command: 'requestFiles' }) を呼ぶ。syncFilesToToday などでファイルを更新する際、setFiles だけでなく vscode.postMessage({ command: 'updateFile', ... }) を送信する。window.addEventListener('message', ...) でバックエンドからの更新を受け取る。フックの作成例 (useVSCodeSync.ts)import { useState, useEffect } from 'react';
+
+// VS Code APIの型定義（簡易）
+declare const vscode: any;
+
+export const useVSCodeSync = () => {
+  const [files, setFiles] = useState<any[]>([]);
+
+  useEffect(() => {
+    // 1. 初期化時にファイル一覧を要求
+    vscode.postMessage({ command: 'requestFiles' });
+
+    // 2. メッセージリスナー
+    const handleMessage = (event: MessageEvent) => {
+      const message = event.data;
+      switch (message.command) {
+        case 'syncFiles':
+          setFiles(message.files);
+          break;
+        case 'fileChanged':
+          setFiles(prev => {
+              // 該当ファイルだけ更新
+              const exists = prev.find(f => f.id === message.file.id);
+              if (exists) {
+                  return prev.map(f => f.id === message.file.id ? message.file : f);
+              }
+              return [...prev, message.file];
+          });
+          break;
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, []);
+
+  // ファイル更新関数（ReactのState更新 + VS Codeへの通知）
+  const updateFileContent = (fileId: string, filePath: string, newContent: string) => {
+    // Optimistic UI update (即座にReact側を更新)
+    setFiles(prev => prev.map(f => f.id === fileId ? { ...f, content: newContent } : f));
+    
+    // VS Codeに保存リクエスト
+    vscode.postMessage({
+      command: 'updateFile',
+      path: filePath,
+      content: newContent
+    });
+  };
+
+  return { files, updateFileContent };
+};
+4. 拡張機能としての UX 改善案VS Codeならではの機能を追加すると、さらに便利になります。"Open in Editor" ボタン:タスクの横にファイルアイコンを置き、クリックするとそのファイル（Inbox.mdなど）をVS Codeの新しいタブで開き、該当行にカーソルを移動させる。vscode.window.showTextDocument と selection オプションで実現可能。CodeLens / Gutter Icon:.md ファイルを直接編集している時、タスク行の左に「Task Flowに追加」ボタン（CodeLens）を表示する。スニペット:task と打つと - [ ] @30m ^blockid が展開されるスニペットを提供。5. 開発のネクストステップyo code コマンドで TypeScript + React の拡張機能プロジェクトを作成する。このドキュメントの extension.ts ロジックを実装する。既存のReactコンポーネントを src/webview にコピーし、上記の useVSCodeSync フックでデータ層を差し替える。ビルドしてデバッグ実行 (F5) する。
